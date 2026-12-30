@@ -8,12 +8,12 @@
 	"resources": {
 		"credentialDocumentation": [
 			{
-				"url": "https://parsera.org/blog/AI-Scraper-by-Parsera-n8n-user-manual"
+				"url": "https://parsera.org/docs/integrations/n8n?ref=n8n"
 			}
 		],
 		"primaryDocumentation": [
 			{
-				"url": "https://parsera.org/blog/AI-Scraper-by-Parsera-n8n-user-manual"
+				"url": "https://parsera.org/docs/integrations/n8n?ref=n8n"
 			}
 		]
 	},

@@ -15,3 +15,10 @@ export type AttributeFieldItem = {
 export type AttributesFieldsParameter = {
 	fieldValues: AttributeFieldItem[];
 };
+
+export type RunParametersParameter = {
+	parameterValues?: Array<{
+		name: string;
+		value: string;
+	}>;
+};
