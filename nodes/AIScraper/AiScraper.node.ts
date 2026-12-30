@@ -12,11 +12,23 @@ import {
 	prepareScrapeRequestBody,
 	prepareAgentExtractRequestBody,
 } from './preSend';
-import { unpackResponseData, pollAsyncRunResult, pollAgentExtractResult } from './postReceive';
+import {
+	throwOnApiError,
+	unpackResponseData,
+	pollExtractResult,
+	pollAsyncRunResult,
+	pollAgentExtractResult,
+} from './postReceive';
+import {
+	formatGeneratedScraper,
+	formatGenerationStatus,
+	generateScrapers,
+	prepareGenerateRequest,
+} from './generate';
 
 export class AiScraper implements INodeType {
 	description: INodeTypeDescription = {
-		displayName: 'AI Scraper',
+		displayName: 'AI Scraper by Parsera',
 		name: 'aiScraper',
 		icon: 'file:aiscraper.svg',
 		group: ['transform'],
@@ -24,7 +36,7 @@ export class AiScraper implements INodeType {
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
 		description: 'Scrape any Website with just a URL and Data Description using Parsera API (10K+ downloads)',
 		defaults: {
-			name: 'AI Scraper',
+			name: 'AI Scraper by Parsera',
 			attributesInputMode: 'fields',
 			prompt: '',
 		},
@@ -43,6 +55,8 @@ export class AiScraper implements INodeType {
 				'Content-Type': 'application/json',
 			},
 			json: true,
+			// Errors are handled by throwOnApiError
+			ignoreHttpStatusErrors: true,
 		},
 		properties: [
 			{
@@ -52,8 +66,8 @@ export class AiScraper implements INodeType {
 				noDataExpression: true,
 				options: [
 					{ name: 'Extractor', value: 'url-extractor' },
-					{ name: 'Scraping Agent', value: 'scraping-agent' },
-					{ name: 'Reusable Scraper', value: 'reusable-scrapers' },
+					{ name: 'AI Agent', value: 'scraping-agent' },
+					{ name: 'Scraping API', value: 'reusable-scrapers' },
 				],
 				default: 'url-extractor',
 			},
@@ -65,17 +79,16 @@ export class AiScraper implements INodeType {
 				displayOptions: { show: { resource: ['url-extractor'] } },
 				options: [
 					{
-						name: 'Extract URL',
+						name: 'Extract Data From a URL',
 						value: 'scrapeUrl',
-						description: 'Provide URL and Data Description',
-						action: 'Extract from URL',
+						description: 'Scrapes structured data from one webpage and returns rows. List the fields you need in Columns.',
+						action: 'Extract data from a URL',
 						routing: {
 							request: {
 								method: 'POST',
-								url: '/extract',
+								url: '/extractor/extract_async',
 								body: {
 									url: '={{$parameter["url"]}}',
-									mode: '={{$parameter["mode"]}}',
 									proxy_country: '={{$parameter["proxyCountry"]}}',
 								}
 							},
@@ -85,22 +98,21 @@ export class AiScraper implements INodeType {
 								],
 							},
 							output: {
-								postReceive: [unpackResponseData],
+								postReceive: [throwOnApiError, pollExtractResult],
 							},
 						},
 					},
 					{
-						name: 'Parse HTML',
+						name: 'Parse HTML Into Structured Data',
 						value: 'parseHtml',
-						description: 'Provide HTML content and Data Description',
-						action: 'Parse HTML',
+						description: 'Returns structured rows from HTML or text you already have. List the fields you need in Columns.',
+						action: 'Parse HTML into structured data',
 						routing: {
 							request: {
 								method: 'POST',
 								url: '/parse',
 								body: {
 									content: '={{$parameter["content"]}}',
-									mode: '={{$parameter["mode"]}}',
 								}
 							},
 							send: {
@@ -109,15 +121,15 @@ export class AiScraper implements INodeType {
 								],
 							},
 							output: {
-								postReceive: [unpackResponseData],
+								postReceive: [throwOnApiError, unpackResponseData],
 							},
 						},
 					},
 					{
-						name: 'Extract Markdown',
+						name: 'Scrape a URL to Markdown',
 						value: 'extractMarkdown',
-						description: 'Convert a URL to clean markdown text',
-						action: 'Extract markdown from URL',
+						description: 'Returns the main content of one webpage as clean markdown text for an LLM or AI agent',
+						action: 'Scrape a URL to markdown',
 						routing: {
 							request: {
 								method: 'POST',
@@ -133,7 +145,7 @@ export class AiScraper implements INodeType {
 								],
 							},
 							output: {
-								postReceive: [unpackResponseData],
+								postReceive: [throwOnApiError, unpackResponseData],
 							},
 						},
 					},
@@ -148,10 +160,10 @@ export class AiScraper implements INodeType {
 				displayOptions: { show: { resource: ['scraping-agent'] } },
 				options: [
 					{
-						name: 'Interact and Extract',
+						name: 'Scrape a Website With an AI Browser Agent',
 						value: 'agentExtract',
-						description: 'Use AI agent to navigate, interact with and extract data from a webpage',
-						action: 'Navigate interact and extract any data',
+						description: 'Browses the website: clicks, scrolls, paginates and fills in search fields, then returns structured data. Slower and more expensive than Extract Data From a URL.',
+						action: 'Scrape a website with an AI browser agent',
 						routing: {
 							request: {
 								method: 'POST',
@@ -166,7 +178,7 @@ export class AiScraper implements INodeType {
 								],
 							},
 							output: {
-								postReceive: [pollAgentExtractResult],
+								postReceive: [throwOnApiError, pollAgentExtractResult],
 							},
 						},
 					},
@@ -181,10 +193,45 @@ export class AiScraper implements INodeType {
 				displayOptions: { show: { resource: ['reusable-scrapers'] } },
 				options: [
 					{
-						name: 'Run Configured Scraper',
+						name: 'Generate a Scraping API',
+						value: 'generateScraper',
+						description: 'Generates a scraping API (scraper code) from a URL and a prompt. Takes a few minutes. Do it once, then reuse it with Run a Generated Scraping API.',
+						action: 'Generate a scraping API',
+						// Used only where n8n ignores customOperations, see generate.ts
+						routing: {
+							request: {
+								method: 'GET',
+							},
+							send: {
+								preSend: [
+									prepareGenerateRequest,
+								],
+							},
+							output: {
+								postReceive: [throwOnApiError, formatGeneratedScraper],
+							},
+						},
+					},
+					{
+						name: 'Get Scraping API Generation Status',
+						value: 'getGenerationStatus',
+						description: 'Checks whether a scraping API is ready, by its ID. Returns the status, sample data and the parameters it needs at run time.',
+						action: 'Get scraping API generation status',
+						routing: {
+							request: {
+								method: 'GET',
+								url: '=/agent/{{encodeURIComponent($parameter["templateId"].trim())}}',
+							},
+							output: {
+								postReceive: [throwOnApiError, formatGenerationStatus],
+							},
+						},
+					},
+					{
+						name: 'Run a Generated Scraping API',
 						value: 'runScraper',
-						description: 'Run a scraper configured on parsera.org',
-						action: 'Run scraper configured on parsera org',
+						description: 'Runs a scraping API on a URL and returns rows. No AI cost per run. Best for scheduled and repeated jobs.',
+						action: 'Run a generated scraping API',
 						routing: {
 							request: {
 								method: 'POST',
@@ -202,7 +249,7 @@ export class AiScraper implements INodeType {
 								],
 							},
 							output: {
-								postReceive: [pollAsyncRunResult],
+								postReceive: [throwOnApiError, pollAsyncRunResult],
 							},
 						},
 					},
@@ -210,12 +257,49 @@ export class AiScraper implements INodeType {
 				default: 'runScraper',
 			},
 			{
+				displayName: 'Use Case',
+				name: 'useCase',
+				type: 'options',
+				noDataExpression: true,
+				default: 'oneScraper',
+				options: [
+					{
+						name: 'One Scraper for Similar Pages',
+						value: 'oneScraper',
+						description: 'Generate once, run on many URLs. 1,000 product pages of one store = 1 scraper.',
+					},
+					{
+						name: 'Generate Many Scrapers',
+						value: 'manyScrapers',
+						description: 'Generate a scraper for each URL. 10 different stores = 10 scrapers.',
+					},
+				],
+				displayOptions: {
+					show: {
+						operation: ['generateScraper'],
+					},
+				},
+			},
+			{
+				displayName: 'Scraping API ID',
+				name: 'templateId',
+				type: 'string',
+				default: '',
+				required: true,
+				description: 'The scraping API ID (template_id) returned by Generate a Scraping API',
+				displayOptions: {
+					show: {
+						operation: ['getGenerationStatus'],
+					},
+				},
+			},
+			{
 				displayName: 'Scraper Name or ID',
 				name: 'existingScraperName',
 				type: 'options',
 				default: '',
 				required: true,
-				description: 'Name of the existing scraper to use for scraping. Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code-examples/expressions/">expression</a>. Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
+				description: 'A scraping API you generated on parsera.org or with Generate a Scraping API. Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>.',
 				typeOptions: {
 					loadOptionsMethod: 'loadExistingScrapers',
 				},
@@ -232,7 +316,7 @@ export class AiScraper implements INodeType {
 				default: '',
 				required: true,
 				description: 'URL of the webpage to extract data from',
-				placeholder: 'Enter URL',
+				placeholder: 'https://example.com/products',
 				displayOptions: {
 					show: {
 						operation: ['scrapeUrl', 'extractMarkdown', 'agentExtract'],
@@ -246,6 +330,59 @@ export class AiScraper implements INodeType {
 				default: '',
 				description: 'Optional URL of the webpage to scrape. If not provided, the scraper will use its default URL configuration.',
 				placeholder: 'Enter URL (optional)',
+				displayOptions: {
+					show: {
+						operation: ['runScraper'],
+					},
+				},
+			},
+			{
+				displayName: 'URL',
+				name: 'url',
+				type: 'string',
+				default: '',
+				required: true,
+				description: 'A typical page to learn from, e.g. one product page or one category page. The scraping API will work on similar pages.',
+				placeholder: 'https://example.com/products/1',
+				displayOptions: {
+					show: {
+						operation: ['generateScraper'],
+					},
+				},
+			},
+			{
+				displayName: 'Parameters',
+				name: 'runParameters',
+				type: 'fixedCollection',
+				default: {},
+				description: 'Only for scraping APIs that need inputs at run time, such as a search query. Generate a Scraping API and Get Scraping API Generation Status list them in parameters_schema.',
+				placeholder: 'Add Parameter',
+				typeOptions: {
+					multipleValues: true,
+				},
+				options: [
+					{
+						name: 'parameterValues',
+						displayName: 'Parameter',
+						values: [
+							{
+								displayName: 'Name',
+								name: 'name',
+								type: 'string',
+								default: '',
+								required: true,
+								description: 'Exact name from parameters_schema, e.g. query',
+							},
+							{
+								displayName: 'Value',
+								name: 'value',
+								type: 'string',
+								default: '',
+								description: 'Value for this run, e.g. designer',
+							},
+						],
+					},
+				],
 				displayOptions: {
 					show: {
 						operation: ['runScraper'],
@@ -274,7 +411,7 @@ export class AiScraper implements INodeType {
 				name: 'prompt',
 				type: 'string',
 				default: '',
-				description: 'Use to provide context and general instructions',
+				description: 'General instructions for the whole page, e.g. "Only products in stock" or "Prices with currency". List the fields themselves in Columns.',
 				displayOptions: {
 					show: {
 						operation: ['scrapeUrl', 'parseHtml'],
@@ -291,7 +428,7 @@ export class AiScraper implements INodeType {
 				type: 'string',
 				default: '',
 				required: true,
-				description: 'Describe what data to extract from the page',
+				description: 'Tell the agent what to do on the site and what to extract, e.g. "Search for red cars, click Show more, go through 10 pages of results and extract car name, rating and description."',
 				placeholder: 'Extract all product names and prices',
 				displayOptions: {
 					show: {
@@ -300,6 +437,36 @@ export class AiScraper implements INodeType {
 				},
 				typeOptions: {
 					rows: 3,
+				},
+			},
+			{
+				displayName: 'Prompt',
+				name: 'agentPrompt',
+				type: 'string',
+				default: '',
+				required: true,
+				description: 'Describe what to extract and any actions before it, e.g. "Product name, price with currency, rating" or "Search for red cars, go through 5 pages and extract name, price and rating"',
+				placeholder: 'Extract product name, price and rating',
+				displayOptions: {
+					show: {
+						operation: ['generateScraper'],
+					},
+				},
+				typeOptions: {
+					rows: 3,
+				},
+			},
+			{
+				displayName: 'Regenerate',
+				name: 'regenerate',
+				type: 'boolean',
+				default: false,
+				description: 'Whether to generate a new scraper instead of reusing the saved one. Turn it on after changing the site, prompt or columns, and off again after the run.',
+				displayOptions: {
+					show: {
+						operation: ['generateScraper'],
+						useCase: ['oneScraper'],
+					},
 				},
 			},
 			{
@@ -332,7 +499,7 @@ export class AiScraper implements INodeType {
 				name: 'attributesFields',
 				type: 'fixedCollection',
 				default: { fieldValues: [{ fieldName: '', fieldType: 'any', fieldDescription: '' }] },
-				description: 'Define data fields to extract. Each column requires a Name and Type.',
+				description: 'Each column becomes a field in every row. Name it like a spreadsheet header (price, product_url).',
 				placeholder: 'Add Column',
 				typeOptions: {
 					multipleValues: true,
@@ -369,11 +536,11 @@ export class AiScraper implements INodeType {
 								]
 							},
 							{
-								displayName: 'Column Prompt (Optional)',
+								displayName: 'Description (Optional)',
 								name: 'fieldDescription',
 								type: 'string',
 								default: '',
-								description: 'Describe what data to place in this column',
+								description: 'Describe what the column should contain. Add it if the name is not enough.',
 								placeholder: 'Enter column description'
 							},
 						],
@@ -401,7 +568,7 @@ export class AiScraper implements INodeType {
 					},
 				},
 			},
-			// Agent: optional output schema behind a toggle
+			// Agent and Generate: optional output schema behind a toggle
 			{
 				displayName: 'Define Output Schema',
 				name: 'enableColumns',
@@ -410,7 +577,7 @@ export class AiScraper implements INodeType {
 				description: 'Whether to define output columns to structure the extracted data',
 				displayOptions: {
 					show: {
-						operation: ['agentExtract'],
+						operation: ['agentExtract', 'generateScraper'],
 					},
 				},
 			},
@@ -434,7 +601,7 @@ export class AiScraper implements INodeType {
 				description: 'Select how to define columns',
 				displayOptions: {
 					show: {
-						operation: ['agentExtract'],
+						operation: ['agentExtract', 'generateScraper'],
 						enableColumns: [true],
 					},
 				},
@@ -445,7 +612,7 @@ export class AiScraper implements INodeType {
 				name: 'attributesFields',
 				type: 'fixedCollection',
 				default: { fieldValues: [] },
-				description: 'Define data fields to extract',
+				description: 'Each column becomes a field in every row. Name it like a spreadsheet header (price, product_url). Columns give more accurate and consistent results.',
 				placeholder: 'Add Column',
 				typeOptions: {
 					multipleValues: true,
@@ -482,11 +649,11 @@ export class AiScraper implements INodeType {
 								]
 							},
 							{
-								displayName: 'Column Prompt (Optional)',
+								displayName: 'Description (Optional)',
 								name: 'fieldDescription',
 								type: 'string',
 								default: '',
-								description: 'Describe what data to place in this column',
+								description: 'Describe what the column should contain. Add it if the name is not enough.',
 								placeholder: 'Enter column description'
 							},
 						],
@@ -494,7 +661,7 @@ export class AiScraper implements INodeType {
 				],
 				displayOptions: {
 					show: {
-						operation: ['agentExtract'],
+						operation: ['agentExtract', 'generateScraper'],
 						enableColumns: [true],
 						attributesInputMode: ['fields'],
 					},
@@ -509,27 +676,10 @@ export class AiScraper implements INodeType {
 				typeOptions: { rows: 8 },
 				displayOptions: {
 					show: {
-						operation: ['agentExtract'],
+						operation: ['agentExtract', 'generateScraper'],
 						enableColumns: [true],
 						attributesInputMode: ['json'],
 					},
-				},
-			},
-			{
-				displayName: 'Mode',
-				name: 'mode',
-				type: 'options',
-				default: 'standard',
-				description: 'Extraction mode. "Precision" may yield better results for data hidden deeper in HTML.',
-				options: [
-					{ name: 'Standard', value: 'standard', description: 'Balanced speed and accuracy' },
-					{ name: 'Precision', value: 'precision', description: 'Extract data hidden inside HTML structures' },
-				],
-				displayOptions: {
-					show: {
-						resource: ['url-extractor'],
-						operation: ['scrapeUrl', 'parseHtml']
-					}
 				},
 			},
 			{
@@ -541,7 +691,7 @@ export class AiScraper implements INodeType {
 					name: country.name,
 					value: country.value,
 				})),
-				description: 'Route request through a proxy in the selected country to access geo-specific content',
+				description: 'Route request through a proxy in the selected country to access geo-specific content. Generated scraping APIs ignore it.',
 				displayOptions: { show: { operation: ['scrapeUrl', 'extractMarkdown', 'runScraper'] } },
 			},
 			{
@@ -549,11 +699,17 @@ export class AiScraper implements INodeType {
 				name: 'cookies',
 				type: 'json',
 				default: '[]',
-				description: 'Optional. Provide cookies as a JSON array of objects, e.g., `[{"name": "session", "value": "abc", "domain": ".example.com"}]`.',
+				description: 'Optional. Provide cookies as a JSON array of objects, e.g., `[{"name": "session", "value": "abc", "domain": ".example.com"}]`. Generated scraping APIs ignore them.',
 				displayOptions: { show: { operation: ['scrapeUrl', 'runScraper'] } },
 			},
 		]
 	} as INodeTypeDescription;
+
+	customOperations = {
+		'reusable-scrapers': {
+			generateScraper: generateScrapers,
+		},
+	};
 
 	methods = {
 		loadOptions: {

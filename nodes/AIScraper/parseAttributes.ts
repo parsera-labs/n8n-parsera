@@ -9,12 +9,14 @@ import {
 	TransformedAttributes,
 } from './types';
 
+type ItemContext = Pick<IExecuteSingleFunctions, 'getNode' | 'getItemIndex'>;
+
 /**
  * Parses attributes defined using the 'Structured Fields' (fixedCollection) mode.
  * Returns a list of {name, type, description} objects matching the API's Attribute schema.
  */
 export function parseAttributesFromFields(
-	context: IExecuteSingleFunctions,
+	context: ItemContext,
 	attributesFieldsParam: AttributesFieldsParameter | undefined,
 ): TransformedAttributes {
 	const node = context.getNode();
@@ -69,7 +71,7 @@ export function parseAttributesFromFields(
  * Returns a list of {name, type, description} objects matching the API's Attribute schema.
  */
 export function parseAttributesFromJson(
-	context: IExecuteSingleFunctions,
+	context: ItemContext,
 	attributesJsonInput: unknown,
 ): TransformedAttributes {
 	const node = context.getNode();

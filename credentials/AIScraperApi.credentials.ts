@@ -8,7 +8,7 @@ import {
 export class AIScraperApi implements ICredentialType {
     name = 'aiScraperApi';
     displayName = 'AI Scraper API';
-    documentationUrl = 'https://docs.parsera.org/api/getting-started/';
+    documentationUrl = 'https://parsera.org/docs/api?ref=n8n';
     properties: INodeProperties[] = [
         {
             displayName: 'API Key',
@@ -19,7 +19,7 @@ export class AIScraperApi implements ICredentialType {
             },
             default: '',
             required: true,
-            description: 'Your Parsera API Key',
+            description: 'Get your API key at <a href="https://parsera.org/app/api?ref=n8n">parsera.org</a>, in the API section of your dashboard',
         },
     ];
     authenticate: IAuthenticateGeneric = {
@@ -32,8 +32,8 @@ export class AIScraperApi implements ICredentialType {
     };
     test: ICredentialTestRequest = {
         request: {
-            baseURL: 'https://agents.parsera.org/v1',
-            url: '/list',
+            baseURL: 'https://api.parsera.org/v1',
+            url: '/scrapers',
         },
     };
 }

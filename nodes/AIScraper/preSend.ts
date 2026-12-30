@@ -1,10 +1,13 @@
 import {
+	IDataObject,
 	IExecuteSingleFunctions,
 	IHttpRequestOptions,
+	INode,
 	NodeOperationError,
 } from 'n8n-workflow';
 import {
 	AttributesFieldsParameter,
+	RunParametersParameter,
 	TransformedAttributes,
 } from './types';
 import {
@@ -13,8 +16,8 @@ import {
 } from './parseAttributes';
 
 
-function sanitizeUrl(
-	node: ReturnType<IExecuteSingleFunctions['getNode']>,
+export function sanitizeUrl(
+	node: INode,
 	raw: unknown,
 	itemIndex: number,
 ): string {
@@ -39,6 +42,24 @@ function sanitizeUrl(
 	}
 
 	return url;
+}
+
+/** Columns behind the "Define Output Schema" toggle. Returns an empty list when it is off. */
+export function getOptionalAttributes(
+	node: INode,
+	itemIndex: number,
+	getParameter: (name: string, fallback: unknown) => unknown,
+): TransformedAttributes {
+	if (!getParameter('enableColumns', false)) return [];
+
+	const context = { getNode: () => node, getItemIndex: () => itemIndex };
+	if (getParameter('attributesInputMode', 'fields') === 'json') {
+		return parseAttributesFromJson(context, getParameter('attributesJson', undefined));
+	}
+	return parseAttributesFromFields(
+		context,
+		getParameter('attributesFields', undefined) as AttributesFieldsParameter | undefined,
+	);
 }
 
 function addAttributesToBody(
@@ -122,6 +143,7 @@ export async function prepareExtractRequestBody(
 	}
 	const body = requestOptions.body as Record<string, any>;
 	body.source = "n8n";
+	body.mode = 'standard';
 
 	const prompt = this.getNodeParameter('prompt', currentItemIndex) as string;
 	if (prompt && prompt.trim() !== '') {
@@ -148,6 +170,7 @@ export async function prepareParseRequestBody(
 	}
 	const body = requestOptions.body as Record<string, any>;
 	body.source = "n8n";
+	body.mode = 'standard';
 
 	const prompt = this.getNodeParameter('prompt', currentItemIndex) as string;
 	if (prompt && prompt.trim() !== '') {
@@ -188,22 +211,11 @@ export async function prepareAgentExtractRequestBody(
 	body.prompt = prompt.trim();
 
 	// Attributes (optional for agent extract)
-	const enableColumns = this.getNodeParameter('enableColumns', currentItemIndex) as boolean;
-	if (enableColumns) {
-		const attributesInputMode = this.getNodeParameter('attributesInputMode', currentItemIndex) as 'fields' | 'json';
-		let transformedAttributes: TransformedAttributes = [];
-
-		if (attributesInputMode === 'fields') {
-			const attributesFieldsParam = this.getNodeParameter('attributesFields', currentItemIndex) as AttributesFieldsParameter | undefined;
-			transformedAttributes = parseAttributesFromFields(this, attributesFieldsParam);
-		} else if (attributesInputMode === 'json') {
-			const attributesJsonParam = this.getNodeParameter('attributesJson', currentItemIndex);
-			transformedAttributes = parseAttributesFromJson(this, attributesJsonParam);
-		}
-
-		if (transformedAttributes.length > 0) {
-			body.attributes = transformedAttributes;
-		}
+	const attributes = getOptionalAttributes(node, currentItemIndex, (name, fallback) =>
+		this.getNodeParameter(name, fallback),
+	);
+	if (attributes.length > 0) {
+		body.attributes = attributes;
 	}
 
 	return requestOptions;
@@ -225,6 +237,26 @@ export async function prepareExtractMarkdownRequestBody(
 	body.url = sanitizeUrl(node, body.url, currentItemIndex);
 
 	return requestOptions;
+}
+
+/** Turns the Parameters list ([{ name, value }]) into the object the API expects. */
+function getRunParameters(context: IExecuteSingleFunctions): IDataObject {
+	const { parameterValues = [] } = context.getNodeParameter(
+		'runParameters',
+		{},
+	) as RunParametersParameter;
+
+	const parameters: IDataObject = {};
+	for (const { name, value } of parameterValues) {
+		const key = String(name ?? '').trim();
+		if (!key) {
+			throw new NodeOperationError(context.getNode(), 'Every row in Parameters needs a name.', {
+				itemIndex: context.getItemIndex(),
+			});
+		}
+		parameters[key] = value;
+	}
+	return parameters;
 }
 
 export async function prepareScrapeRequestBody(
@@ -253,6 +285,11 @@ export async function prepareScrapeRequestBody(
 	// URL is already in body from routing config, just ensure it's trimmed if present
 	if (body.url && typeof body.url === 'string') {
 		body.url = body.url.trim();
+	}
+
+	const parameters = getRunParameters(this);
+	if (Object.keys(parameters).length > 0) {
+		body.parameters = parameters;
 	}
 
 	addCookiesToBody(this, body);
