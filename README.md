@@ -30,7 +30,7 @@ Follow the [installation guide](https://docs.n8n.io/integrations/community-nodes
     *   **Parse HTML Into Structured Data:** Get structured rows from HTML or text you already have.
     *   **Scrape a URL to Markdown:** Get the main content of a webpage as clean markdown.
 *   **AI Agent**
-    *   **Scrape a Website With an AI Browser Agent:** An AI agent browses the website, clicks, scrolls and paginates, then returns structured data. Pressing Stop in n8n also stops the agent.
+    *   **Scrape a Website With an AI Browser Agent:** An AI agent browses the website, clicks, scrolls and paginates, then returns structured data.
 *   **Scraping API**
     *   **Generate a Scraping API:** Generate reusable scraper code from a URL and a prompt. Takes a few minutes and needs at least 50 credits on your balance.
     *   **Run a Generated Scraping API:** Run a scraping API on similar pages, with no AI cost per run.
@@ -43,7 +43,9 @@ Follow the [installation guide](https://docs.n8n.io/integrations/community-nodes
 | **One Scraper for Similar Pages** (default) | Generates once and reuses the scraper for all rows and all later runs | 1,000 product pages of one store = 1 scraper |
 | **Generate Many Scrapers** | Generates a scraper for each URL, 5 at a time | 10 different stores = 10 scrapers |
 
-**One Scraper** never generates a second scraper on its own. A URL from another site, a changed prompt or changed columns give an error. Turn on **Regenerate** to replace the saved scraper, and turn it off again after the run.
+**One Scraper** never generates a second scraper on its own. A URL from another site, a changed prompt or changed columns give an error. Turn on **Regenerate** to replace the saved scraper, and turn it off again after the run. If the new generation fails, the node keeps the previous scraper.
+
+If the first generation fails, the next runs show the same error and do not spend credits again. Change the prompt, or turn on **Regenerate** to try again.
 
 n8n saves the scraper only in runs of an active workflow. Each manual test run generates a new one. If you press Stop before the scraper is ready, the next run continues with the same scraper.
 
@@ -54,6 +56,10 @@ Each row returns `template_id` (the scraping API ID), `status`, `name`, `url`, `
 ### Parameters
 
 Some scraping APIs need inputs at run time, for example `query` = `designer` and `city` = `Berlin`. Generate a Scraping API lists them in `parameters_schema`. Add one row per parameter in **Parameters**. A parameter without a `default` is required.
+
+### Many rows
+
+Parsera accepts 100 requests per minute. With more rows the node waits and sends the rest later, so 1,000 pages take about 10 minutes to start. To send rows more slowly, open the node's **Settings > Request Options > Batching**, for example 40 items per batch and an interval of 30000 ms.
 
 ## Credentials
 
@@ -103,7 +109,7 @@ If you are new to n8n, you might find the [Try it out](https://docs.n8n.io/try-i
 
 ## Version history
 
-*   **0.4.0** — Renamed to AI Scraper by Parsera. Added Generate a Scraping API and Get Scraping API Generation Status, Parameters for running a scraping API, and clearer operation names and error messages. Extract Data From a URL now waits for long pages. Stop in n8n also stops the AI agent. Removed Mode: extraction always uses the standard mode. Existing workflows keep working.
+*   **0.4.0** — Renamed to AI Scraper by Parsera. Added Generate a Scraping API and Get Scraping API Generation Status, Parameters for running a scraping API, and clearer operation names and error messages. Extract Data From a URL now waits for long pages. Removed Mode: extraction always uses the standard mode. Existing workflows keep working.
 *   **0.3.0** — Added Extract Markdown operation, Scraping Agent (Interact and Extract) resource, renamed old scraping agents to Reusable Scrapers, restructured resources, URL validation, polished operation names.
 *   **0.2.1** — Unified API, simplified scraper interface.
 *   **0.2.0** — Added templates, load available agents from API, rearranged actions.

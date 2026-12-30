@@ -4,6 +4,7 @@
 # npm sign-in uses Trusted Publishing (OIDC), so there is no npm token in this repository.
 # One-time setup on npmjs.com, package n8n-nodes-aiscraper > Settings > Trusted Publisher:
 #   GitHub Actions, organization "parsera-labs", repository "n8n-parsera", workflow "publish.yml".
+#   In "Allowed actions" turn on "npm publish".
 
 name: Publish
 
@@ -17,22 +18,17 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: Publish to npm
+  build:
+    name: Build the package
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      # Lets npm verify that the package is published by this workflow
-      id-token: write
 
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to a commit, because a tag can be moved to other code
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          # Trusted Publishing needs npm 11.5.1 or newer, included in Node 24
           node-version: 24
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Check that the tag matches package.json
         run: |
@@ -44,5 +40,35 @@ jobs:
 
       - run: npm ci
 
-      # Build and lint run in prepublishOnly
-      - run: npm publish --provenance --access public
+      # Build and lint
+      - run: npm run prepublishOnly
+
+      - run: npm pack
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package
+          path: '*.tgz'
+          if-no-files-found: error
+
+  # Separate job, so that dependencies installed for the build cannot use the right to publish
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      # Lets npm verify that the package is published by this workflow
+      id-token: write
+
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # Trusted Publishing needs npm 11.5.1 or newer, included in Node 24
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - run: npm publish ./*.tgz --provenance --access public

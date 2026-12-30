@@ -12,6 +12,7 @@ import {
 	ApiContext,
 	apiRequest,
 	getApiErrorMessage,
+	ignoreStop,
 	MAX_WAIT_MS,
 	pollStatus,
 	throwIfStopped,
@@ -39,7 +40,23 @@ type ScraperSource = {
 	columns: string;
 };
 
-type SavedScraper = ScraperSource & { id: string };
+type SavedScraper = ScraperSource & {
+	id: string;
+	/** Run that started the generation. */
+	executionId?: string;
+	/** Second try after a failed generation, not repeated on its own again. */
+	isRetry?: boolean;
+};
+
+/** Kept in the workflow's static data by node ID, so it survives renaming the node. */
+type NodeStore = {
+	/** Working scraper. Replaced only when a new one is ready. */
+	ready?: SavedScraper;
+	/** Generation that was started but not finished yet. */
+	unfinished?: SavedScraper;
+	/** Last failed generation. Not repeated without Regenerate. */
+	failed?: SavedScraper & { error: string };
+};
 
 type ParameterGetter = (name: string, fallback: unknown) => unknown;
 
@@ -55,6 +72,9 @@ const generationsInProgress = new WeakMap<
  * (or a second run at the same time) would generate another scraper.
  */
 const unfinishedGenerations = new Map<string, SavedScraper>();
+
+/** One Scraper generations that were requested but have no ID yet, by workflow and node. */
+const startingGenerations = new Map<string, Promise<unknown>>();
 
 /** Generate Many: queue per node, so that no more than 5 generations run at the same time. */
 const queues = new WeakMap<IDataObject, ParallelLimit>();
@@ -137,13 +157,26 @@ class GenerationError extends NodeOperationError {
 	}
 }
 
-async function startGeneration(context: ApiContext, input: GenerateInput): Promise<string> {
+async function startGeneration(
+	context: ApiContext,
+	input: GenerateInput,
+	failedId?: string,
+): Promise<string> {
 	throwIfStopped(context);
 
 	const body: IDataObject = { url: input.url, prompt: input.prompt, source: 'n8n' };
 	if (input.attributes.length > 0) body.attributes = input.attributes;
 
-	const response = await apiRequest(context, 'POST', '/agent/generate', body);
+	// Build again under the failed ID, so that a retry does not count towards the scrapers limit
+	if (failedId) body.template_id = failedId;
+
+	// Parsera may have accepted the request already, so wait for the ID even after Stop
+	let response = await apiRequest(ignoreStop(context), 'POST', '/agent/generate', body);
+	if (response.statusCode === 404 && failedId) {
+		// The failed scraper was deleted on Parsera
+		delete body.template_id;
+		response = await apiRequest(ignoreStop(context), 'POST', '/agent/generate', body);
+	}
 	if (response.statusCode >= 400) {
 		const notEnoughCredits =
 			response.statusCode === 402 && /credits/i.test(String(response.body.detail));
@@ -195,28 +228,43 @@ async function waitForScraper(
 	id: string,
 	immediate = false,
 ): Promise<IDataObject> {
-	const scraper = await pollStatus(context, {
-		path: `/agent/${id}`,
-		finalStatuses: ['ready', 'failed'],
-		intervalMs: GENERATION_POLL_MS,
-		immediate,
-	});
-	if (!scraper) {
+	try {
+		const scraper = await pollStatus(context, {
+			path: `/agent/${id}`,
+			finalStatuses: ['ready', 'failed'],
+			intervalMs: GENERATION_POLL_MS,
+			immediate,
+		});
+		if (scraper) return await checkReady(context, scraper);
+	} catch (error) {
+		throwIfStopped(context);
+		// Parsera goes on generating, so the row must keep the ID
 		throw new GenerationError(
 			context.getNode(),
-			`The scraper is still generating after ${MAX_WAIT_MS / 60_000} minutes. Check it later with Get Scraping API Generation Status.`,
+			`Could not check the scraper on Parsera: ${(error as Error).message}. Check it later with Get Scraping API Generation Status.`,
 			id,
 			'generating',
 		);
 	}
-	return await checkReady(context, scraper);
+	throw new GenerationError(
+		context.getNode(),
+		`The scraper is still generating after ${MAX_WAIT_MS / 60_000} minutes. Check it later with Get Scraping API Generation Status.`,
+		id,
+		'generating',
+	);
 }
 
-function generationFailed(node: INode, site: string, scraper: IDataObject): GenerationError {
+function generationFailed(
+	node: INode,
+	site: string,
+	id: string,
+	error: unknown,
+	howToRetry = 'turn on Regenerate to try again',
+): GenerationError {
 	return new GenerationError(
 		node,
-		`Could not generate a scraper for ${site}: ${scraper.error || 'unknown error'}. Check the URL and the prompt, then try again.`,
-		scraper.template_id as string,
+		`Could not generate a scraper for ${site}: ${error || 'unknown error'}. Check the URL and the prompt, then ${howToRetry}.`,
+		id,
 	);
 }
 
@@ -243,33 +291,73 @@ function getNodeKey(context: ApiContext): string {
 	return `${context.getWorkflow().id}:${context.getNode().id}`;
 }
 
-function getSavedScraper(context: ApiContext): SavedScraper | undefined {
-	const saved = context.getWorkflowStaticData('node').scraper as SavedScraper | undefined;
-	return saved ?? unfinishedGenerations.get(getNodeKey(context));
+function getStore(context: ApiContext): NodeStore {
+	const store = context.getWorkflowStaticData('global')[`parsera:${context.getNode().id}`];
+	return (store ?? {}) as NodeStore;
 }
 
-function saveScraper(context: ApiContext, scraper: SavedScraper): void {
-	context.getWorkflowStaticData('node').scraper = { ...scraper };
+function setStore(context: ApiContext, store: NodeStore): void {
+	context.getWorkflowStaticData('global')[`parsera:${context.getNode().id}`] = { ...store };
 }
 
-function forgetScraper(context: ApiContext): void {
-	delete context.getWorkflowStaticData('node').scraper;
+function isFromThisRun(context: ApiContext, saved?: SavedScraper): boolean {
+	return saved?.executionId !== undefined && saved.executionId === context.getExecutionId();
+}
+
+function getSavedScraper(context: ApiContext, regenerate: boolean): SavedScraper | undefined {
+	const { unfinished, ready } = getStore(context);
+	const saved = unfinishedGenerations.get(getNodeKey(context)) ?? unfinished ?? ready;
+	// Regenerate makes one new scraper per run, so the next steps of a loop use that one
+	return regenerate && !isFromThisRun(context, saved) ? undefined : saved;
+}
+
+function saveReady(context: ApiContext, scraper: SavedScraper): void {
+	setStore(context, { ready: { ...scraper } });
 	unfinishedGenerations.delete(getNodeKey(context));
 }
 
-async function createAndSave(context: ApiContext, input: GenerateInput): Promise<IDataObject> {
-	const id = await startGeneration(context, input);
-	// Save before waiting: after Stop or a timeout the next run continues with this scraper
-	const created = { id, ...getSource(input) };
-	saveScraper(context, created);
-	unfinishedGenerations.set(getNodeKey(context), created);
+/** Keeps the previous working scraper, if there is one. */
+function saveFailed(context: ApiContext, scraper: SavedScraper, error: unknown): void {
+	const { ready } = getStore(context);
+	setStore(context, { ready, failed: { ...scraper, error: String(error || '') } });
+	unfinishedGenerations.delete(getNodeKey(context));
+}
 
-	const scraper = await waitForScraper(context, id);
-	if (scraper.status === 'failed') {
-		forgetScraper(context);
-		throw generationFailed(context.getNode(), input.site, scraper);
+async function createAndSave(
+	context: ApiContext,
+	input: GenerateInput,
+	isRetry = false,
+): Promise<IDataObject> {
+	const key = getNodeKey(context);
+	const { failed } = getStore(context);
+	const start = startGeneration(
+		context,
+		input,
+		failed?.site === input.site ? failed.id : undefined,
+	);
+	startingGenerations.set(key, start.catch(() => undefined));
+
+	let created: SavedScraper;
+	try {
+		created = {
+			id: await start,
+			...getSource(input),
+			executionId: context.getExecutionId(),
+			isRetry,
+		};
+		// Save before waiting: after Stop or a timeout the next run continues with this scraper
+		unfinishedGenerations.set(key, created);
+	} finally {
+		startingGenerations.delete(key);
 	}
-	unfinishedGenerations.delete(getNodeKey(context));
+	setStore(context, { ...getStore(context), unfinished: created });
+
+	const scraper = await waitForScraper(context, created.id);
+	if (scraper.status === 'failed') {
+		saveFailed(context, created, scraper.error);
+		throw generationFailed(context.getNode(), input.site, created.id, scraper.error);
+	}
+	saveReady(context, created);
 	return scraper;
 }
 
@@ -289,12 +377,24 @@ async function reuseSaved(
 
 	const scraper = await waitForScraper(context, saved.id, true);
 	if (scraper.status === 'failed') {
-		// It failed after the previous run stopped waiting, so there is no working scraper yet
-		forgetScraper(context);
-		return await createAndSave(context, input);
+		const { ready } = getStore(context);
+		if (ready?.id === saved.id) {
+			throw new GenerationError(
+				context.getNode(),
+				`The saved scraper no longer works: ${scraper.error || 'unknown error'}. Fix it on parsera.org, or turn on Regenerate to generate a new scraper.`,
+				saved.id,
+			);
+		}
+
+		saveFailed(context, saved, scraper.error);
+		// It failed after the previous run stopped waiting, so nobody saw the error: try once more
+		const failedEarlier = current.statusCode === 200 && current.body.status !== 'generating';
+		if (failedEarlier && !ready && !saved.isRetry) {
+			return await createAndSave(context, input, true);
+		}
+		throw generationFailed(context.getNode(), saved.site, saved.id, scraper.error);
 	}
-	saveScraper(context, saved);
-	unfinishedGenerations.delete(getNodeKey(context));
+	saveReady(context, saved);
 	return scraper;
 }
 
@@ -307,13 +407,27 @@ async function getOneScraper(
 	const store = context.getWorkflowStaticData('node');
 	const source = getSource(input);
 
+	// Another run is requesting a scraper right now: wait for its ID instead of paying for a second one
+	const key = getNodeKey(context);
+	while (startingGenerations.has(key) && !generationsInProgress.has(store)) {
+		await startingGenerations.get(key);
+	}
+
 	// Rows can arrive in parallel (AI Agent, old n8n versions): join the generation already running
 	const running = generationsInProgress.get(store);
-	const saved = regenerate ? undefined : getSavedScraper(context);
+	const saved = getSavedScraper(context, regenerate);
 	const expected = running?.source ?? saved;
-	const mismatch = expected && getMismatch(source, expected, !running);
+	const mismatch = expected && getMismatch(source, expected, !running && !regenerate);
 	if (mismatch) throw new GenerationError(context.getNode(), mismatch);
 	if (running) return await running.scraper;
+
+	const { failed } = getStore(context);
+	if (!saved && failed) {
+		const isRepeat = regenerate
+			? isFromThisRun(context, failed)
+			: !getMismatch(source, failed, false);
+		if (isRepeat) throw generationFailed(context.getNode(), failed.site, failed.id, failed.error);
+	}
 
 	const scraper = saved
 		? reuseSaved(context, input, saved)
@@ -339,7 +453,7 @@ async function getNewScraper(context: ApiContext, input: GenerateInput): Promise
 		const id = await startGeneration(context, input);
 		const scraper = await waitForScraper(context, id);
 		if (scraper.status === 'failed') {
-			throw generationFailed(context.getNode(), input.site, scraper);
+			throw generationFailed(context.getNode(), input.site, id, scraper.error, 'try again');
 		}
 		return scraper;
 	});
@@ -377,6 +491,15 @@ function withItemIndex(error: Error, itemIndex: number): Error {
 
 type Row = { itemIndex: number; url: string; input?: GenerateInput; error?: Error };
 
+/** URL for a failed row. Empty when the URL expression itself is what failed. */
+function readRawUrl(context: IExecuteFunctions, itemIndex: number): string {
+	try {
+		return String(context.getNodeParameter('url', itemIndex, '') ?? '');
+	} catch {
+		return '';
+	}
+}
+
 function readRows(context: IExecuteFunctions): Row[] {
 	let items = context.getInputData();
 	// As an AI Agent tool the node gets its input through another connection
@@ -391,7 +514,7 @@ function readRows(context: IExecuteFunctions): Row[] {
 		} catch (error) {
 			return {
 				itemIndex,
-				url: String(context.getNodeParameter('url', itemIndex, '') ?? ''),
+				url: readRawUrl(context, itemIndex),
 				error: error as Error,
 			};
 		}
@@ -400,14 +523,14 @@ function readRows(context: IExecuteFunctions): Row[] {
 
 async function generateOne(context: IExecuteFunctions, rows: Row[]): Promise<INodeExecutionData[]> {
 	const regenerate = context.getNodeParameter('regenerate', 0, false) as boolean;
-	const saved = regenerate ? undefined : getSavedScraper(context);
+	const saved = getSavedScraper(context, regenerate);
 	const firstInput = rows.find((row) => row.input)?.input;
 	const expected = saved ?? (firstInput && getSource(firstInput));
 
 	// Check every row before spending credits on a generation
 	for (const row of rows) {
 		if (row.input && expected) {
-			const mismatch = getMismatch(getSource(row.input), expected, saved !== undefined);
+			const mismatch = getMismatch(getSource(row.input), expected, !!saved && !regenerate);
 			if (mismatch) row.error = new GenerationError(context.getNode(), mismatch);
 		}
 		if (row.error && !context.continueOnFail()) throw withItemIndex(row.error, row.itemIndex);

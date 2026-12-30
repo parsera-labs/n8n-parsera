@@ -1,8 +1,12 @@
 import {
+	DeclarativeRestApiSettings,
 	IDataObject,
 	IExecuteFunctions,
+	IExecutePaginationFunctions,
 	IExecuteSingleFunctions,
 	IHttpRequestMethods,
+	IHttpRequestOptions,
+	INodeExecutionData,
 	NodeOperationError,
 	sleep,
 } from 'n8n-workflow';
@@ -12,6 +16,8 @@ export const MAX_WAIT_MS = 1_800_000; // 30 minutes
 
 const ABORT_CHECK_MS = 500;
 const MAX_POLL_FAILURES = 5;
+const RATE_LIMIT_RESET_MS = 60_000;
+const MAX_RATE_LIMIT_WAIT_MS = 7_200_000; // 2 hours, enough for about 12,000 rows
 
 export type ApiContext = IExecuteFunctions | IExecuteSingleFunctions;
 
@@ -19,6 +25,49 @@ export type ApiResponse = {
 	statusCode: number;
 	body: IDataObject;
 };
+
+type RequestOptionsParameter = {
+	proxy?: string;
+	allowUnauthorizedCerts?: boolean;
+	timeout?: number;
+};
+
+function parseProxy(context: ApiContext, proxy: string): IHttpRequestOptions['proxy'] {
+	const match = /^(\w+):\/\/(?:([^:@/]*)(?::([^@/]*))?@)?(\[[^\]]+\]|[^:/@]+):(\d+)\/?$/.exec(proxy.trim());
+	if (!match) {
+		throw new NodeOperationError(context.getNode(), 'The proxy is not valid', {
+			description: 'Use the format http://username:password@myproxy:3128',
+		});
+	}
+	const [, protocol, username, password = '', host, port] = match;
+	return {
+		protocol,
+		host,
+		port: Number(port),
+		...(username
+			? {
+					auth: {
+						username: decodeURIComponent(username),
+						password: decodeURIComponent(password),
+					},
+				}
+			: {}),
+	};
+}
+
+/** The node's Request Options. n8n applies them only to the requests it sends itself. */
+function getRequestOptions(context: ApiContext): Partial<IHttpRequestOptions> {
+	const { proxy, allowUnauthorizedCerts, timeout } = (
+		'getItemIndex' in context
+			? context.getNodeParameter('requestOptions', {})
+			: context.getNodeParameter('requestOptions', 0, {})
+	) as RequestOptionsParameter;
+	return {
+		...(proxy ? { proxy: parseProxy(context, proxy) } : {}),
+		...(allowUnauthorizedCerts ? { skipSslCertificateValidation: true } : {}),
+		...(timeout ? { timeout } : {}),
+	};
+}
 
 /** Calls the Parsera API. HTTP errors are returned with their status code, not thrown. */
 export async function apiRequest(
@@ -37,6 +86,7 @@ export async function apiRequest(
 			json: true,
 			returnFullResponse: true,
 			ignoreHttpStatusErrors: true,
+			...getRequestOptions(context),
 		},
 	);
 
@@ -92,6 +142,29 @@ export async function waitUnlessStopped(context: ApiContext, ms: number): Promis
 	while (Date.now() < end) {
 		await sleep(Math.min(ABORT_CHECK_MS, end - Date.now()));
 		throwIfStopped(context);
+	}
+}
+
+/** Parsera refused the request because of its rate limit and started nothing, so it can be sent again. */
+export class RateLimitError extends NodeOperationError {}
+
+/**
+ * Sends the row's request, and sends it again when Parsera is over its limit of requests per minute.
+ * n8n sends all rows at once, so without this more than 100 rows would fail.
+ */
+export async function sendWithinRateLimit(
+	this: IExecutePaginationFunctions,
+	requestData: DeclarativeRestApiSettings.ResultOptions,
+): Promise<INodeExecutionData[]> {
+	const startTime = Date.now();
+	for (;;) {
+		try {
+			return await this.makeRoutingRequest(requestData);
+		} catch (error) {
+			const isTooLong = Date.now() - startTime > MAX_RATE_LIMIT_WAIT_MS;
+			if (!(error instanceof RateLimitError) || isTooLong) throw error;
+		}
+		await waitUnlessStopped(this, RATE_LIMIT_RESET_MS + Math.random() * 5000);
 	}
 }
 

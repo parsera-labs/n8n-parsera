@@ -12,6 +12,7 @@ import {
 	prepareScrapeRequestBody,
 	prepareAgentExtractRequestBody,
 } from './preSend';
+import { sendWithinRateLimit } from './api';
 import {
 	throwOnApiError,
 	unpackResponseData,
@@ -58,6 +59,8 @@ export class AiScraper implements INodeType {
 			// Errors are handled by throwOnApiError
 			ignoreHttpStatusErrors: true,
 		},
+		// Not real pagination: n8n lets a node resend a request only here. Used where `paginate` is true
+		requestOperations: { pagination: sendWithinRateLimit },
 		properties: [
 			{
 				displayName: 'Resource',
@@ -96,6 +99,7 @@ export class AiScraper implements INodeType {
 								preSend: [
 									prepareExtractRequestBody,
 								],
+								paginate: true,
 							},
 							output: {
 								postReceive: [throwOnApiError, pollExtractResult],
@@ -119,6 +123,7 @@ export class AiScraper implements INodeType {
 								preSend: [
 									prepareParseRequestBody,
 								],
+								paginate: true,
 							},
 							output: {
 								postReceive: [throwOnApiError, unpackResponseData],
@@ -143,6 +148,7 @@ export class AiScraper implements INodeType {
 								preSend: [
 									prepareExtractMarkdownRequestBody,
 								],
+								paginate: true,
 							},
 							output: {
 								postReceive: [throwOnApiError, unpackResponseData],
@@ -176,6 +182,7 @@ export class AiScraper implements INodeType {
 								preSend: [
 									prepareAgentExtractRequestBody,
 								],
+								paginate: true,
 							},
 							output: {
 								postReceive: [throwOnApiError, pollAgentExtractResult],
@@ -247,6 +254,7 @@ export class AiScraper implements INodeType {
 								preSend: [
 									prepareScrapeRequestBody,
 								],
+								paginate: true,
 							},
 							output: {
 								postReceive: [throwOnApiError, pollAsyncRunResult],
@@ -461,7 +469,7 @@ export class AiScraper implements INodeType {
 				name: 'regenerate',
 				type: 'boolean',
 				default: false,
-				description: 'Whether to generate a new scraper instead of reusing the saved one. Turn it on after changing the site, prompt or columns, and off again after the run.',
+				description: 'Whether to generate a new scraper instead of reusing the saved one. Turn it on after changing the site, prompt or columns, or after a failed generation, and off again after the run.',
 				displayOptions: {
 					show: {
 						operation: ['generateScraper'],

@@ -12,6 +12,7 @@ import {
 	isStopped,
 	MAX_WAIT_MS,
 	pollStatus,
+	RateLimitError,
 } from './api';
 
 const MAX_WAIT_MINUTES = MAX_WAIT_MS / 60_000;
@@ -47,7 +48,9 @@ export async function throwOnApiError(
 ): Promise<INodeExecutionData[]> {
 	if (response.statusCode >= 400) {
 		const body = response.body;
-		throw new NodeOperationError(
+		const isRateLimit = response.statusCode === 429;
+		const ErrorClass = isRateLimit ? RateLimitError : NodeOperationError;
+		throw new ErrorClass(
 			this.getNode(),
 			getApiErrorMessage({
 				statusCode: response.statusCode,
@@ -56,7 +59,12 @@ export async function throwOnApiError(
 						? (body as IDataObject)
 						: { detail: String(body ?? '') },
 			}),
-			{ itemIndex: this.getItemIndex(), description: `HTTP ${response.statusCode}` },
+			{
+				itemIndex: this.getItemIndex(),
+				description: isRateLimit
+					? 'Send fewer rows at once: Settings > Request Options > Batching'
+					: `HTTP ${response.statusCode}`,
+			},
 		);
 	}
 	return items;
@@ -106,9 +114,11 @@ export async function pollExtractResult(
 		);
 	}
 	if (result.status === 'failed') {
+		// Parsera often returns only the words "Extraction failed"
+		const reason = String(result.error ?? '').replace(/^extraction failed\W*/i, '');
 		throw new NodeOperationError(
 			this.getNode(),
-			`Extraction failed: ${result.error || 'unknown error'}`,
+			`Extraction failed: ${reason || 'Parsera gave no reason. Check that the page opens, then check Proxy Country, the format of Cookies, and Columns'}`,
 		);
 	}
 
@@ -160,7 +170,7 @@ export async function pollAsyncRunResult(
 	return toItems(rows);
 }
 
-/** Waits for POST /agent/extract. Pressing Stop in n8n also stops the agent on Parsera. */
+/** Waits for POST /agent/extract. Pressing Stop in n8n also asks Parsera to stop the agent. */
 export async function pollAgentExtractResult(
 	this: IExecuteSingleFunctions,
 	_items: INodeExecutionData[],
